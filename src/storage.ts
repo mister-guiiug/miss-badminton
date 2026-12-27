@@ -19,6 +19,13 @@ import {
   renameInMatches,
   upsertPlayer,
 } from './players';
+import {
+  hasMatch,
+  readableMatches,
+  unreadableItems,
+  withoutMatch,
+  withUpdatedMatches,
+} from './history-items';
 import type { z } from 'zod';
 import { createIdb } from '@mister-guiiug/dev-pwa-config/idb';
 
@@ -137,6 +144,76 @@ function safeWrite(key: string, value: unknown): void {
   }
 }
 
+/** La copie locale de l'historique, éléments illisibles compris. */
+function readLocalHistory(): unknown[] {
+  try {
+    const parsed: unknown = JSON.parse(
+      localStorage.getItem(LS.history) ?? '[]'
+    );
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Écrit la copie locale, plafonnée. Un contenu qui n'est même pas une liste ne
+ * se fusionne pas : il part de côté avant d'être remplacé.
+ */
+function writeLocalHistory(items: readonly unknown[]): void {
+  try {
+    const raw = localStorage.getItem(LS.history);
+    if (raw !== null && !isJsonArray(raw)) {
+      localStorage.setItem(`${LS.history}_invalid_${Date.now()}`, raw);
+    }
+  } catch {
+    /* localStorage plein ou indisponible */
+  }
+  safeWrite(LS.history, items.slice(0, MAX_HISTORY));
+}
+
+function isJsonArray(raw: string): boolean {
+  try {
+    return Array.isArray(JSON.parse(raw));
+  } catch {
+    return false;
+  }
+}
+
+const IDB_HISTORY = 'history';
+/** Contenu d'IndexedDB mis de côté parce que ce n'était pas une liste. */
+const IDB_HISTORY_ASIDE = 'history_invalid';
+
+let idbHistoryQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Lit, transforme et réécrit l'historique complet. `null` rendu par `change` :
+ * rien à écrire.
+ *
+ * Les opérations passent l'une APRÈS l'autre : deux lectures simultanées
+ * partiraient du même état, et la seconde écriture effacerait la première.
+ * `change` reçoit `null` quand rien n'est encore enregistré. Une lecture en
+ * échec rend la même chose que l'absence dans le socle : on la reconnaît à la
+ * clé, qui existe, et on n'écrit pas par-dessus.
+ */
+function changeIdbHistory(
+  change: (items: unknown[] | null) => readonly unknown[] | null
+): Promise<void> {
+  const run = async () => {
+    const raw = await idb.get(IDB_HISTORY);
+    if (raw === undefined && (await idb.keys()).includes(IDB_HISTORY)) return;
+    const next = change(Array.isArray(raw) ? raw : null);
+    if (next === null) return;
+    if (raw !== undefined && !Array.isArray(raw)) {
+      if (!(await idb.set(IDB_HISTORY_ASIDE, raw))) return;
+    }
+    await idb.set(IDB_HISTORY, next);
+  };
+  const done = idbHistoryQueue.then(run);
+  idbHistoryQueue = done.catch(() => undefined);
+  return done;
+}
+
 function safeRemove(key: string): void {
   try {
     localStorage.removeItem(key);
@@ -192,15 +269,14 @@ function runPlayersMigration(): void {
     const legacyNames =
       safeReadValidated(LS.legacyPlayers, PlayerNamesSchema, []) ?? [];
     const known = safeReadValidated(LS.players, PlayerArraySchema, []) ?? [];
-    const history =
-      safeReadValidated(LS.history, SavedMatchArraySchema, []) ?? [];
-    const result = migratePlayers(history, {
+    const items = readLocalHistory();
+    const result = migratePlayers(readableMatches(items), {
       knownPlayers: known,
       legacyNames,
     });
     safeWrite(LS.players, result.players.slice(0, MAX_PLAYERS));
     if (result.changed) {
-      safeWrite(LS.history, result.matches.slice(0, MAX_HISTORY));
+      writeLocalHistory(withUpdatedMatches(items, result.matches));
     }
     backupAndRemove(LS.legacyPlayers, 'players');
     localStorage.setItem(LS.playersVersion, PLAYERS_VERSION);
@@ -271,14 +347,14 @@ export const storage = {
     storage.savePlayers(
       players.map(p => (p.id === id ? { ...p, name: clean } : p))
     );
-    const local = renameInMatches(storage.loadHistory(), id, clean);
-    if (local.changed) safeWrite(LS.history, local.matches);
-    void idb.get('history').then(raw => {
-      const parsed = SavedMatchArraySchema.safeParse(raw ?? []);
-      if (!parsed.success) return;
-      const full = renameInMatches(parsed.data, id, clean);
-      if (full.changed) void idb.set('history', full.matches);
-    });
+    const renamed = (items: unknown[] | null) => {
+      if (!items) return null;
+      const result = renameInMatches(readableMatches(items), id, clean);
+      return result.changed ? withUpdatedMatches(items, result.matches) : null;
+    };
+    const local = renamed(readLocalHistory());
+    if (local) writeLocalHistory(local);
+    void changeIdbHistory(renamed);
     return 'ok';
   },
   replacePlayers: (players: unknown): boolean => {
@@ -306,77 +382,74 @@ export const storage = {
    * à `MAX_HISTORY`). `loadHistoryAsync` complète plus tard avec la version
    * complète depuis IndexedDB.
    */
-  loadHistory: (): SavedMatch[] =>
-    safeReadValidated(LS.history, SavedMatchArraySchema, []) ?? [],
+  loadHistory: (): SavedMatch[] => readableMatches(readLocalHistory()),
   /**
    * Lecture async depuis IndexedDB (source de vérité, non plafonnée).
    * Effectue une migration one-shot localStorage → IDB si IDB est vide.
    */
   loadHistoryAsync: async (): Promise<SavedMatch[]> => {
-    const raw = await idb.get('history');
-    if (raw !== undefined) {
-      const result = SavedMatchArraySchema.safeParse(raw);
-      if (result.success) {
-        // C'est ICI que la migration des profils voit l'historique COMPLET :
-        // la passe synchrone n'a lu que la copie plafonnée à 200 matchs, donc
-        // un joueur qui n'apparaît qu'au 201e match n'aurait jamais eu de
-        // profil. La migration est additive, la rejouer ne duplique rien.
-        const absorbed = storage.absorbHistory(result.data);
-        if (absorbed !== result.data) {
-          await idb.set('history', absorbed);
-          safeWrite(LS.history, absorbed.slice(0, MAX_HISTORY));
-        }
-        return absorbed;
+    let history = storage.loadHistory();
+    await changeIdbHistory(items => {
+      const stored = readableMatches(items ?? []);
+      if (stored.length === 0) {
+        // Rien de lisible dans IDB : la copie locale prend la tête, devant ce
+        // qu'on n'a pas su lire (migration douce si IDB est vide).
+        return history.length > 0 ? [...history, ...(items ?? [])] : null;
       }
-    }
-    // IDB vide : seed depuis localStorage si présent (migration douce).
-    const fromLs = storage.loadHistory();
-    if (fromLs.length > 0) {
-      await idb.set('history', fromLs);
-    }
-    return fromLs;
+      // C'est ICI que la migration des profils voit l'historique COMPLET :
+      // la passe synchrone n'a lu que la copie plafonnée à 200 matchs, donc
+      // un joueur qui n'apparaît qu'au 201e match n'aurait jamais eu de
+      // profil. La migration est additive, la rejouer ne duplique rien.
+      history = storage.absorbHistory(stored);
+      if (history === stored) return null;
+      const next = withUpdatedMatches(items ?? [], history);
+      writeLocalHistory(next);
+      return next;
+    });
+    return history;
   },
   saveMatchToHistory: (m: SavedMatch): void => {
-    const current = storage.loadHistory();
-    if (current.some(x => x.id === m.id)) return;
-    const next = [m, ...current];
+    const local = readLocalHistory();
+    if (hasMatch(local, m.id)) return;
     // localStorage : cache plafonné pour la lecture synchrone d'init.
-    safeWrite(LS.history, next.slice(0, MAX_HISTORY));
-    // IDB : source de vérité non plafonnée. On lit l'état IDB, on insère
-    // en tête, et on ré-écrit. Le `void` est volontaire — l'UI ne doit pas
-    // attendre l'IDB pour répondre.
-    void idb.get('history').then(raw => {
-      const parsed = SavedMatchArraySchema.safeParse(raw ?? []);
-      const base: SavedMatch[] = parsed.success ? parsed.data : [];
-      if (base.some(x => x.id === m.id)) return;
-      void idb.set('history', [m, ...base]);
+    writeLocalHistory([m, ...local]);
+    // IDB : source de vérité non plafonnée. Le `void` est volontaire — l'UI ne
+    // doit pas attendre l'IDB pour répondre. Encore vide, elle part de la copie
+    // locale : partir de rien masquerait les matchs qu'elle seule contient.
+    void changeIdbHistory(items => {
+      const base = items ?? local;
+      return hasMatch(base, m.id) ? null : [m, ...base];
     });
+  },
+  /** Réécrit UN match, sans toucher aux autres. */
+  updateMatchInHistory: (m: SavedMatch): void => {
+    writeLocalHistory(withUpdatedMatches(readLocalHistory(), [m]));
+    void changeIdbHistory(items => items && withUpdatedMatches(items, [m]));
   },
   removeMatchFromHistory: (id: string): void => {
-    const next = storage.loadHistory().filter(m => m.id !== id);
-    safeWrite(LS.history, next);
-    void idb.get('history').then(raw => {
-      const parsed = SavedMatchArraySchema.safeParse(raw ?? []);
-      if (!parsed.success) return;
-      void idb.set(
-        'history',
-        parsed.data.filter(m => m.id !== id)
-      );
-    });
+    writeLocalHistory(withoutMatch(readLocalHistory(), id));
+    void changeIdbHistory(items => items && withoutMatch(items, id));
   },
+  /** Efface TOUT, y compris ce qui était illisible : c'est ce qui est demandé. */
   clearHistory: (): void => {
     safeRemove(LS.history);
-    void idb.set('history', []);
+    void changeIdbHistory(() => []).then(() => idb.remove(IDB_HISTORY_ASIDE));
   },
   /**
-   * Remplace tout l'historique (utilisé par l'import) en passant par la
-   * validation. Retourne `false` si la donnée fournie n'est pas valide.
+   * Remplace l'historique (utilisé par l'import) en passant par la validation.
+   * Retourne `false` si la donnée fournie n'est pas valide. Les matchs
+   * illisibles restent : la personne ne les voit pas, elle n'a pas pu choisir
+   * de les perdre.
    */
   replaceHistory: (matches: unknown): boolean => {
     const result = SavedMatchArraySchema.safeParse(matches);
     if (!result.success) return false;
-    safeWrite(LS.history, result.data.slice(0, MAX_HISTORY));
-    void idb.set('history', result.data);
+    const replaced = (items: unknown[] | null) => [
+      ...result.data,
+      ...unreadableItems(items ?? [], result.data),
+    ];
+    writeLocalHistory(replaced(readLocalHistory()));
+    void changeIdbHistory(replaced);
     return true;
   },
 
