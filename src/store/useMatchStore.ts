@@ -677,11 +677,11 @@ export const useMatchStore = create<MatchState>()(
       saveToHistory: match => {
         const history = get().matchHistory;
         if (history.some(m => m.id === match.id)) return;
-        // `storage.saveMatchToHistory` applique le plafond MAX_HISTORY ;
-        // on re-lit ensuite l'historique pour rester en cohérence avec
-        // ce qui est réellement persisté (source de vérité = localStorage).
         storage.saveMatchToHistory(match);
-        set({ matchHistory: storage.loadHistory() });
+        // Le match s'ajoute à la liste en mémoire. Relire `storage` rendrait la
+        // copie plafonnée à 200 matchs, et une correction de score écrirait
+        // ensuite cette liste tronquée sur l'historique complet.
+        set({ matchHistory: [match, ...history] });
         // Un match préparé depuis eBad se lie à son match eBad en finissant —
         // sauf si celui-ci l'est déjà : la revanche jouée avec la même
         // configuration ne vole pas la liaison du premier match.
@@ -741,11 +741,11 @@ export const useMatchStore = create<MatchState>()(
           finalSetWins,
           winner,
         };
-        // Remplacement atomique : on rebâtit la liste persistée puis on
-        // re-synchronise l'état Zustand depuis le storage (source de vérité).
-        const nextHistory = history.map(m => (m.id === matchId ? updated : m));
-        storage.replaceHistory(nextHistory);
-        set({ matchHistory: storage.loadHistory() });
+        // Un seul match change : on ne réécrit que lui, jamais la liste.
+        storage.updateMatchInHistory(updated);
+        set({
+          matchHistory: history.map(m => (m.id === matchId ? updated : m)),
+        });
         return true;
       },
 
