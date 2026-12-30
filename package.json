@@ -61,8 +61,8 @@
   },
   "dependencies": {
     "@rive-app/react-canvas": "^4.45.0",
-    "@sentry/react": "^11.29.0",
-    "posthog-js": "^1.467.13",
+    "@sentry/react": "^11.30.0",
+    "posthog-js": "^1.467.17",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.8",
